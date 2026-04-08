@@ -1,0 +1,263 @@
+<?php
+/**
+ * All-in-One SMM Panel Bot & Admin Panel
+ * Provider: JustAnotherPanel (JAP)
+ */
+
+// --- CONFIGURATION ---
+$CONFIG = [
+    'BOT_TOKEN'      => '8359909667:AAECNcvN4qJc_jEZUUFMHNtEv1LtL5P4X14',
+    'ADMIN_PASSWORD' => 'admin7047', // Change this for security
+    'BKASH_NUMBER'   => '01960097047',
+    'SMM_API_URL'    => 'https://justanotherpanel.com/api/v2',
+    'SMM_API_KEY'    => 'af33295c047cf2a186466f9a89eaa700',
+    'DB_FILE'        => 'smm_panel_v3.sqlite',
+    'CURRENCY'       => 'BDT'
+];
+
+// --- DATABASE INITIALIZATION ---
+try {
+    $db = new PDO("sqlite:" . $CONFIG['DB_FILE']);
+    $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $db->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+
+    $db->exec("CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tg_id TEXT UNIQUE,
+        name TEXT,
+        username TEXT,
+        api_key TEXT,
+        balance REAL DEFAULT 0,
+        step TEXT,
+        temp_data TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )");
+
+    $db->exec("CREATE TABLE IF NOT EXISTS services (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        service_id INTEGER,
+        name TEXT,
+        category TEXT,
+        rate REAL,
+        min INTEGER,
+        max INTEGER
+    )");
+
+    $db->exec("CREATE TABLE IF NOT EXISTS orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        jap_order_id INTEGER,
+        service_name TEXT,
+        link TEXT,
+        quantity INTEGER,
+        cost REAL,
+        status TEXT DEFAULT 'Pending',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )");
+
+    $db->exec("CREATE TABLE IF NOT EXISTS payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        trx_id TEXT UNIQUE,
+        amount REAL DEFAULT 0,
+        status TEXT DEFAULT 'Pending',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )");
+} catch (Exception $e) { die("Database Error"); }
+
+// --- HELPERS ---
+function bot($method, $params = []) {
+    global $CONFIG;
+    $url = "https://api.telegram.org/bot" . $CONFIG['BOT_TOKEN'] . "/" . $method;
+    $ch = curl_init($url);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, $params);
+    return json_decode(curl_exec($ch), true);
+}
+
+function jap_api($action, $params = []) {
+    global $CONFIG;
+    $params['key'] = $CONFIG['SMM_API_KEY'];
+    $params['action'] = $action;
+    $ch = curl_init($CONFIG['SMM_API_URL']);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($params));
+    return json_decode(curl_exec($ch), true);
+}
+
+// --- BOT WEBHOOK LOGIC ---
+$input = file_get_contents('php://input');
+$update = json_decode($input, true);
+
+if ($update) {
+    $msg = $update['message'] ?? $update['callback_query']['message'] ?? null;
+    $chat_id = $msg['chat']['id'] ?? null;
+    $text = $update['message']['text'] ?? null;
+    $data = $update['callback_query']['data'] ?? null;
+
+    if (!$chat_id) exit;
+
+    // Get User
+    $stmt = $db->prepare("SELECT * FROM users WHERE tg_id = ?");
+    $stmt->execute([$chat_id]);
+    $user = $stmt->fetch();
+
+    if (!$user) {
+        $apiKey = bin2hex(random_bytes(8));
+        $stmt = $db->prepare("INSERT INTO users (tg_id, name, username, api_key) VALUES (?, ?, ?, ?)");
+        $stmt->execute([$chat_id, $msg['from']['first_name'], $msg['from']['username'] ?? 'N/A', $apiKey]);
+        $stmt = $db->prepare("SELECT * FROM users WHERE tg_id = ?"); $stmt->execute([$chat_id]);
+        $user = $stmt->fetch();
+    }
+
+    // Callbacks
+    if ($data) {
+        bot('answerCallbackQuery', ['callback_query_id' => $update['callback_query']['id']]);
+        
+        if ($data == 'menu_order') {
+            $cats = $db->query("SELECT DISTINCT category FROM services ORDER BY category ASC")->fetchAll();
+            if (!$cats) {
+                bot('sendMessage', ['chat_id' => $chat_id, 'text' => "❌ No services available. Admin needs to Import Services first."]);
+            } else {
+                $btns = [];
+                foreach ($cats as $c) $btns[] = [['text' => $c['category'], 'callback_data' => "cat_" . base64_encode($c['category'])]];
+                bot('sendMessage', ['chat_id' => $chat_id, 'text' => "📁 Select a Category:", 'reply_markup' => json_encode(['inline_keyboard' => $btns])]);
+            }
+        }
+
+        if (strpos($data, 'cat_') === 0) {
+            $cat = base64_decode(substr($data, 4));
+            $stmt = $db->prepare("SELECT * FROM services WHERE category = ?");
+            $stmt->execute([$cat]);
+            $btns = [];
+            foreach ($stmt->fetchAll() as $s) $btns[] = [['text' => $s['name'] . " - " . $s['rate'] . " " . $CONFIG['CURRENCY'], 'callback_data' => "svc_" . $s['id']]];
+            bot('sendMessage', ['chat_id' => $chat_id, 'text' => "🎁 Select Service:", 'reply_markup' => json_encode(['inline_keyboard' => $btns])]);
+        }
+
+        if (strpos($data, 'svc_') === 0) {
+            $id = substr($data, 4);
+            $db->prepare("UPDATE users SET step = 'wait_link', temp_data = ? WHERE tg_id = ?")->execute([$id, $chat_id]);
+            bot('sendMessage', ['chat_id' => $chat_id, 'text' => "🔗 Please send the Target URL/Link:"]);
+        }
+
+        if ($data == 'menu_wallet') {
+            bot('sendMessage', ['chat_id' => $chat_id, 'text' => "💰 *Wallet Info*\n\nBalance: {$user['balance']} {$CONFIG['CURRENCY']}\n\nTo Top-up:\n1. Send money (bKash Personal) to: `{$CONFIG['BKASH_NUMBER']}`\n2. Submit the Transaction ID below.", 'parse_mode' => 'Markdown', 'reply_markup' => json_encode(['inline_keyboard' => [[['text' => '💵 Submit TrxID', 'callback_data' => 'topup']]]])]);
+        }
+
+        if ($data == 'topup') {
+            $db->prepare("UPDATE users SET step = 'wait_trx' WHERE tg_id = ?")->execute([$chat_id]);
+            bot('sendMessage', ['chat_id' => $chat_id, 'text' => "📥 Send your bKash TrxID:"]);
+        }
+        exit;
+    }
+
+    // Text Handler
+    if ($text == '/start') {
+        $db->prepare("UPDATE users SET step = NULL WHERE tg_id = ?")->execute([$chat_id]);
+        $kb = ['inline_keyboard' => [
+            [['text' => '🛒 Order', 'callback_data' => 'menu_order'], ['text' => '💰 Wallet', 'callback_data' => 'menu_wallet']],
+            [['text' => '📜 History', 'callback_data' => 'menu_history'], ['text' => '👤 Profile', 'callback_data' => 'menu_profile']]
+        ]];
+        bot('sendMessage', ['chat_id' => $chat_id, 'text' => "🚀 *Welcome to JAP SMM Bot!*\n\nBalance: {$user['balance']} {$CONFIG['CURRENCY']}", 'parse_mode' => 'Markdown', 'reply_markup' => json_encode($kb)]);
+    } 
+    elseif ($user['step'] == 'wait_link') {
+        $db->prepare("UPDATE users SET step = 'wait_qty', temp_data = ? WHERE tg_id = ?")->execute([$user['temp_data'] . "|" . $text, $chat_id]);
+        bot('sendMessage', ['chat_id' => $chat_id, 'text' => "🔢 Enter Quantity:"]);
+    }
+    elseif ($user['step'] == 'wait_qty') {
+        $parts = explode('|', $user['temp_data']);
+        $svc_db_id = $parts[0]; $link = $parts[1]; $qty = (int)$text;
+        
+        $stmt = $db->prepare("SELECT * FROM services WHERE id = ?"); $stmt->execute([$svc_db_id]);
+        $svc = $stmt->fetch();
+        $cost = ($svc['rate'] / 1000) * $qty;
+
+        if ($user['balance'] < $cost) {
+            bot('sendMessage', ['chat_id' => $chat_id, 'text' => "❌ Insufficient Balance! Cost: $cost BDT"]);
+        } else {
+            $db->prepare("UPDATE users SET balance = balance - ?, step = NULL WHERE tg_id = ?")->execute([$cost, $chat_id]);
+            $res = jap_api('add', ['service' => $svc['service_id'], 'link' => $link, 'quantity' => $qty]);
+            
+            if (isset($res['order'])) {
+                $db->prepare("INSERT INTO orders (user_id, jap_order_id, service_name, link, quantity, cost) VALUES (?, ?, ?, ?, ?, ?)")
+                   ->execute([$user['id'], $res['order'], $svc['name'], $link, $qty, $cost]);
+                bot('sendMessage', ['chat_id' => $chat_id, 'text' => "✅ Order Placed!\nID: " . $res['order']]);
+            } else {
+                $db->prepare("UPDATE users SET balance = balance + ? WHERE tg_id = ?")->execute([$cost, $chat_id]);
+                bot('sendMessage', ['chat_id' => $chat_id, 'text' => "❌ API Error: " . ($res['error'] ?? 'Unknown')]);
+            }
+        }
+        $db->prepare("UPDATE users SET step = NULL WHERE tg_id = ?")->execute([$chat_id]);
+    }
+    elseif ($user['step'] == 'wait_trx') {
+        try {
+            $db->prepare("INSERT INTO payments (user_id, trx_id) VALUES (?, ?)")->execute([$user['id'], $text]);
+            bot('sendMessage', ['chat_id' => $chat_id, 'text' => "✅ TrxID submitted for verification."]);
+        } catch (Exception $e) { bot('sendMessage', ['chat_id' => $chat_id, 'text' => "❌ Duplicate or Invalid TrxID."]); }
+        $db->prepare("UPDATE users SET step = NULL WHERE tg_id = ?")->execute([$chat_id]);
+    }
+}
+
+// --- ADMIN PANEL ---
+if (isset($_GET['admin'])) {
+    session_start();
+    if (isset($_POST['l'])) { if ($_POST['p'] === $CONFIG['ADMIN_PASSWORD']) $_SESSION['a'] = true; }
+    if (!isset($_SESSION['a'])): ?>
+        <body style="background:#f0f2f5; font-family:sans-serif; display:flex; justify-content:center; align-items:center; height:100vh;">
+            <form method="POST" style="background:white; padding:40px; border-radius:10px; box-shadow:0 4px 6px rgba(0,0,0,0.1);">
+                <h2>SMM Admin Login</h2>
+                <input type="password" name="p" style="width:100%; padding:10px; margin-bottom:10px;" placeholder="Password">
+                <button type="submit" name="l" style="width:100%; padding:10px; background:#007bff; color:white; border:none; cursor:pointer;">Login</button>
+            </form>
+        </body>
+    <?php else: 
+        if (isset($_GET['import'])) {
+            $services = jap_api('services');
+            if ($services) {
+                $db->exec("DELETE FROM services");
+                $stmt = $db->prepare("INSERT INTO services (service_id, name, category, rate, min, max) VALUES (?,?,?,?,?,?)");
+                foreach($services as $s) $stmt->execute([$s['service'], $s['name'], $s['category'], $s['rate'], $s['min'], $s['max']]);
+                echo "<script>alert('Services Updated!'); window.location='?admin';</script>";
+            }
+        }
+        if (isset($_GET['approve'])) {
+            $stmt = $db->prepare("SELECT * FROM payments WHERE id = ?"); $stmt->execute([$_GET['approve']]);
+            $p = $stmt->fetch();
+            if ($p['status'] == 'Pending') {
+                $db->prepare("UPDATE payments SET status = 'Approved', amount = ? WHERE id = ?")->execute([$_GET['amt'], $_GET['approve']]);
+                $db->prepare("UPDATE users SET balance = balance + ? WHERE id = ?")->execute([$_GET['amt'], $p['user_id']]);
+                bot('sendMessage', ['chat_id' => $db->query("SELECT tg_id FROM users WHERE id=".$p['user_id'])->fetch()['tg_id'], 'text' => "✅ Payment Approved! ".$_GET['amt']." BDT added."]);
+            }
+            header("Location: ?admin");
+        }
+    ?>
+    <body style="font-family:sans-serif; background:#f4f4f4; padding:20px;">
+        <nav style="background:#333; color:white; padding:15px; border-radius:5px; margin-bottom:20px;">
+            <b>SMM Admin Panel</b> | <a href="?admin" style="color:white;">Dashboard</a> | <a href="?admin&import=1" style="color:yellow;">Import Services (JAP)</a>
+        </nav>
+        
+        <h3>Pending Payments</h3>
+        <table border="1" width="100%" style="background:white; border-collapse:collapse;">
+            <tr style="background:#ddd;"><th>User ID</th><th>TrxID</th><th>Action</th></tr>
+            <?php foreach($db->query("SELECT * FROM payments WHERE status='Pending'") as $pay): ?>
+            <tr>
+                <td><?=$pay['user_id']?></td><td><?=$pay['trx_id']?></td>
+                <td>
+                    <form method="GET"><input type="hidden" name="admin"><input type="hidden" name="approve" value="<?=$pay['id']?>">
+                    <input type="number" name="amt" placeholder="Amount" required><button type="submit">Approve</button></form>
+                </td>
+            </tr>
+            <?php endforeach; ?>
+        </table>
+
+        <h3>Users</h3>
+        <table border="1" width="100%" style="background:white; border-collapse:collapse; margin-top:20px;">
+            <tr style="background:#ddd;"><th>TG Name</th><th>Balance</th><th>API Key</th></tr>
+            <?php foreach($db->query("SELECT * FROM users") as $u): ?>
+            <tr><td><?=$u['name']?></td><td><?=$u['balance']?></td><td><code><?=$u['api_key']?></code></td></tr>
+            <?php endforeach; ?>
+        </table>
+    </body>
+    <?php endif; exit;
+} ?>
